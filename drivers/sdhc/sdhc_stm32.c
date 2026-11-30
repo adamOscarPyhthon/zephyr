@@ -53,6 +53,25 @@ struct sdhc_stm32_data {
 	struct k_sem device_sync_sem;  /* Sync between device communication messages */
 	void *sdio_dma_buf;            /* DMA buffer for SDIO data transfer */
 	uint32_t total_transfer_bytes; /* number of bytes transferred */
+	/* ATOCO host recovery (see sdhc_stm32_host_recover). Appended, so the
+	 * offsets above stay what diagnostic readers were built against.
+	 */
+	volatile uint32_t xfer_flags;  /* STA end/error flags the ISR saw for the transfer in flight */
+	uint32_t recoveries;           /* host resets done since boot */
+	uint32_t recover_why;          /* reason of the last one (SDHC_STM32_RECOVER_*) */
+	uint32_t recover_sta;          /* STA as it was when the last one began */
+	uint32_t xfer_timeouts;        /* transfers that got no interrupt in CONFIG_SD_CMD_TIMEOUT */
+	uint32_t xfer_data_errors;     /* transfers that ended in a data-phase error flag */
+};
+
+#define SDHC_STM32_XFER_ERR_FLAGS \
+	(SDMMC_FLAG_DCRCFAIL | SDMMC_FLAG_DTIMEOUT | SDMMC_FLAG_RXOVERR | SDMMC_FLAG_TXUNDERR)
+
+enum {
+	SDHC_STM32_RECOVER_TIMEOUT = 1,      /* no completion interrupt for a CMD53 */
+	SDHC_STM32_RECOVER_DATA_ERROR = 2,   /* CMD53 ended in CRC / timeout / overrun / underrun */
+	SDHC_STM32_RECOVER_BUSY_REQUEST = 3, /* handle found not READY at the start of a request */
+	SDHC_STM32_RECOVER_BUSY_SET_IO = 4,  /* handle found not READY in set_io (card re-init) */
 };
 
 /*
@@ -205,6 +224,75 @@ static int sdhc_stm32_sd_init(const struct device *dev)
 	return 0;
 }
 
+/*
+ * ATOCO: put the host back after a transfer that did not end.
+ *
+ * Measured on Arduino Opta (STM32H747 SDMMC1 + CYW4343W, 2026-11-30): a CMD53
+ * by DMA whose DATAEND never arrives leaves the HAL handle in
+ * HAL_SDIO_STATE_BUSY and the data path state machine active (STA.DPSMACT).
+ * Only HAL_SDIO_IRQHandler()'s DATAEND branch sets READY again, so from then
+ * on every request was refused ("SDIO Card is busy"), sd_init() of a
+ * re-initialised card failed in HAL_SDIO_ConfigFrequency() (-EIO), and
+ * nothing short of an MCU reset brought the bus back. Clearing the flags, the
+ * FIFO and the DMA enable by hand did not release the state machine; a reset
+ * of the peripheral does.
+ *
+ * So: pulse the peripheral's RCC reset, then put back what the reset cleared
+ * and the card still relies on -- CLKCR as it was (divider, bus width, edge,
+ * flow control), power ON, DCTRL.SDIOEN -- and mark the handle READY. The card
+ * is not touched: it keeps its RCA, bus width and function state; the caller
+ * gets an error for the transfer and decides about retries or aborts.
+ *
+ * Called with bus_mutex held, from thread context.
+ */
+static void sdhc_stm32_host_recover(const struct device *dev, uint32_t why)
+{
+	struct sdhc_stm32_data *data = dev->data;
+	const struct sdhc_stm32_config *config = dev->config;
+	SDIO_HandleTypeDef *hsd = config->hsd;
+	SDMMC_TypeDef *sdmmc = hsd->Instance;
+	uint32_t clkcr, sdioen;
+	unsigned int key;
+
+	key = irq_lock();
+	data->recover_sta = sdmmc->STA;
+	data->recover_why = why;
+	data->recoveries++;
+	clkcr = sdmmc->CLKCR;
+	sdioen = sdmmc->DCTRL & SDMMC_DCTRL_SDIOEN;
+
+#if defined(SDMMC1) && defined(__HAL_RCC_SDMMC1_FORCE_RESET)
+	if (sdmmc == SDMMC1) {
+		__HAL_RCC_SDMMC1_FORCE_RESET();
+		__HAL_RCC_SDMMC1_RELEASE_RESET();
+	}
+#endif
+#if defined(SDMMC2) && defined(__HAL_RCC_SDMMC2_FORCE_RESET)
+	if (sdmmc == SDMMC2) {
+		__HAL_RCC_SDMMC2_FORCE_RESET();
+		__HAL_RCC_SDMMC2_RELEASE_RESET();
+	}
+#endif
+
+	sdmmc->CLKCR = clkcr;
+	(void)SDMMC_PowerState_ON(sdmmc);
+	sdmmc->DCTRL = sdioen;
+
+	hsd->Context = 0U; /* SDIO_CONTEXT_NONE */
+	hsd->ErrorCode = HAL_SDIO_ERROR_NONE;
+	hsd->State = HAL_SDIO_STATE_READY;
+	data->xfer_flags = 0U;
+	irq_unlock(key);
+
+	k_sem_reset(&data->device_sync_sem);
+
+	/* 74 clock cycles before the next command: 185 us at 400 kHz */
+	k_busy_wait(250);
+
+	LOG_ERR("SDIO host recovered (why %u, STA was 0x%08x, %u so far)", why,
+		data->recover_sta, data->recoveries);
+}
+
 static int sdhc_stm32_activate(const struct device *dev)
 {
 	int ret;
@@ -300,6 +388,9 @@ static int sdhc_stm32_rw_extended(const struct device *dev, struct sdhc_command 
 			LOG_ERR("DMA buffer allocation failed");
 			return -ENOMEM;
 		}
+		/* ATOCO: nothing left over from an earlier transfer may end this one */
+		k_sem_reset(&dev_data->device_sync_sem);
+		dev_data->xfer_flags = 0U;
 	}
 
 	if (direction == SDIO_IO_WRITE) {
@@ -338,8 +429,23 @@ static int sdhc_stm32_rw_extended(const struct device *dev, struct sdhc_command 
 
 		/* Wait for whole transfer to complete */
 		if (k_sem_take(&dev_data->device_sync_sem, K_MSEC(CONFIG_SD_CMD_TIMEOUT)) != 0) {
+			/* ATOCO: the transfer is still in flight (handle BUSY, DMA armed on
+			 * the buffer about to be freed). Stop the host before letting go.
+			 */
+			dev_data->xfer_timeouts++;
+			sdhc_stm32_host_recover(dev, SDHC_STM32_RECOVER_TIMEOUT);
 			k_free(dev_data->sdio_dma_buf);
 			return -ETIMEDOUT;
+		}
+
+		/* ATOCO: a data-phase error wakes this thread exactly like DATAEND does,
+		 * and the HAL leaves the handle BUSY for it. It is a failed transfer.
+		 */
+		if ((dev_data->xfer_flags & SDHC_STM32_XFER_ERR_FLAGS) != 0U) {
+			dev_data->xfer_data_errors++;
+			sdhc_stm32_host_recover(dev, SDHC_STM32_RECOVER_DATA_ERROR);
+			k_free(dev_data->sdio_dma_buf);
+			return -EIO;
 		}
 
 		if (direction == SDIO_IO_READ) {
@@ -391,9 +497,11 @@ static int sdhc_stm32_request(const struct device *dev, struct sdhc_command *cmd
 	}
 
 	if (HAL_SDIO_GetState(config->hsd) != HAL_SDIO_STATE_READY) {
-		LOG_ERR("SDIO Card is busy");
-		k_mutex_unlock(&dev_data->bus_mutex);
-		return -ETIMEDOUT;
+		/* ATOCO: requests are serialised by bus_mutex, so nobody can be using a
+		 * handle that is not READY here: an earlier transfer left it that way.
+		 * Refusing (the original code) refused for ever.
+		 */
+		sdhc_stm32_host_recover(dev, SDHC_STM32_RECOVER_BUSY_REQUEST);
 	}
 
 	(void)pm_device_runtime_get(dev);
@@ -489,6 +597,11 @@ static int sdhc_stm32_set_io(const struct device *dev, struct sdhc_io *ios)
 	/* Prevent the clocks to be stopped during the request */
 	pm_policy_state_lock_get(PM_STATE_SUSPEND_TO_IDLE, PM_ALL_SUBSTATES);
 	k_mutex_lock(&data->bus_mutex, K_FOREVER);
+
+	if (HAL_SDIO_GetState(config->hsd) != HAL_SDIO_STATE_READY) {
+		/* ATOCO: HAL_SDIO_ConfigFrequency() below fails on a stale handle */
+		sdhc_stm32_host_recover(dev, SDHC_STM32_RECOVER_BUSY_SET_IO);
+	}
 
 	if ((ios->clock != 0) && (host_io->clock != ios->clock)) {
 		if ((ios->clock > props->f_max) || (ios->clock < props->f_min)) {
@@ -645,9 +758,14 @@ void sdhc_stm32_event_isr(const struct device *dev)
 	struct sdhc_stm32_data *data = dev->data;
 	const struct sdhc_stm32_config *config = dev->config;
 
-	if (__HAL_SDIO_GET_FLAG(config->hsd,
-				SDMMC_FLAG_DATAEND | SDMMC_FLAG_DCRCFAIL | SDMMC_FLAG_DTIMEOUT |
-				SDMMC_FLAG_RXOVERR | SDMMC_FLAG_TXUNDERR)) {
+	uint32_t ended = config->hsd->Instance->STA &
+			 (SDMMC_FLAG_DATAEND | SDHC_STM32_XFER_ERR_FLAGS);
+
+	if (ended != 0U) {
+		/* ATOCO: the error flags are cleared a few lines down; the waiting
+		 * thread needs to know which of them ended its transfer.
+		 */
+		data->xfer_flags |= ended;
 		k_sem_give(&data->device_sync_sem);
 	}
 
