@@ -168,6 +168,15 @@ const struct airoc_trace *airoc_trace_get(void)
 static bool airoc_radio_suspect;
 static uint32_t airoc_radio_resets;
 
+/* The radio reset frees the WHD interface and clears airoc_if while the network
+ * stack's TX thread may be on its way into whd_network_send_ethernet_data()
+ * with it (measured 2026-11-30: UsageFault in that call, r0 = NULL, 70 ms into
+ * a reset). The reset holds this for its whole length; a send that cannot have
+ * it at once is a send into a radio that is being rebuilt, and is dropped.
+ */
+static K_MUTEX_DEFINE(airoc_tx_lock);
+uint32_t airoc_tx_dropped_in_reset; /* not static: read by address in diagnostic builds */
+
 #if defined(SPI_DATA_IRQ_SHARED)
 PINCTRL_DT_INST_DEFINE(0);
 #endif
@@ -457,9 +466,21 @@ static int airoc_mgmt_send(const struct device *dev, struct net_pkt *pkt)
 	size_t pkt_len = net_pkt_get_len(pkt);
 	struct net_buf *buf = NULL;
 
+	/* not while the radio is being reset, and not into an interface that is gone */
+	if (k_mutex_lock(&airoc_tx_lock, K_NO_WAIT) != 0) {
+		airoc_tx_dropped_in_reset++;
+		return -EIO;
+	}
+	if (airoc_if == NULL) {
+		airoc_tx_dropped_in_reset++;
+		k_mutex_unlock(&airoc_tx_lock);
+		return -EIO;
+	}
+
 	/* Read the packet payload */
 	if (net_pkt_read(pkt, data->frame_buf, pkt_len) < 0) {
 		LOG_ERR("net_pkt_read failed");
+		k_mutex_unlock(&airoc_tx_lock);
 		return -EIO;
 	}
 
@@ -467,6 +488,7 @@ static int airoc_mgmt_send(const struct device *dev, struct net_pkt *pkt)
 	ret = airoc_wifi_host_buffer_get((whd_buffer_t *) &buf, WHD_NETWORK_TX,
 					 pkt_len + sizeof(data_header_t), 0);
 	if ((ret != WHD_SUCCESS) || (buf == NULL)) {
+		k_mutex_unlock(&airoc_tx_lock);
 		return -EIO;
 	}
 
@@ -487,6 +509,7 @@ static int airoc_mgmt_send(const struct device *dev, struct net_pkt *pkt)
 #if defined(CONFIG_NET_STATISTICS_WIFI)
 		data->stats.errors.tx++;
 #endif
+		k_mutex_unlock(&airoc_tx_lock);
 		return -EIO;
 	}
 
@@ -495,6 +518,7 @@ static int airoc_mgmt_send(const struct device *dev, struct net_pkt *pkt)
 	data->stats.pkts.tx++;
 #endif
 
+	k_mutex_unlock(&airoc_tx_lock);
 	return 0;
 }
 
@@ -777,6 +801,14 @@ static int airoc_radio_reset_locked(const struct device *dev, enum airoc_reset_w
 	whd_result_t r_deinit;
 	int ret;
 
+	/* the stack stops handing packets to an interface that is dormant; the lock
+	 * waits out a send already inside WHD and keeps the next ones out
+	 */
+	if (data->iface != NULL) {
+		net_if_dormant_on(data->iface);
+	}
+	k_mutex_lock(&airoc_tx_lock, K_FOREVER);
+
 	r_deinit = airoc_wlan_teardown(dev, t0);
 	airoc_sta_if = NULL;
 	airoc_if = NULL;
@@ -812,6 +844,7 @@ static int airoc_radio_reset_locked(const struct device *dev, enum airoc_reset_w
 	airoc_radio_resets++;
 	airoc_trace_push(AIROC_TRACE_RADIO_RESET, (uint16_t)(((uint16_t)why << 8) | ((-ret) & 0xFF)),
 			 r_deinit, k_uptime_get_32() - t0);
+	k_mutex_unlock(&airoc_tx_lock);
 	return ret;
 }
 

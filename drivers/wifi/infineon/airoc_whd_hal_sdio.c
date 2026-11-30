@@ -235,6 +235,71 @@ whd_result_t whd_bus_sdio_irq_enable(whd_driver_t whd_driver, whd_bool_t enable)
  * Implement OOB functionality
  */
 
+/*
+ * ATOCO: level watch on the host-wake line.
+ *
+ * The line is a level (the chip holds it while it has something for the host)
+ * but the GPIO interrupt is an edge, and the WHD thread only reads from the
+ * chip when an edge was counted (thread_info.bus_interrupt) -- its wait has no
+ * poll timeout (WHD_THREAD_POLL_TIMEOUT is "never"). A read of the chip's
+ * interrupt status that fails leaves the line asserted with no edge to come,
+ * and reception stops for good.
+ *
+ * Every 100 ms while the OOB interrupt is enabled: a line found asserted on two
+ * consecutive looks gets the notification its edge would have given. In normal
+ * running the line is asserted for well under a millisecond at a time, so this
+ * does nothing.
+ *
+ * Off unless airoc_oob_poll_enable is non-zero. It is a plain variable so a
+ * diagnostic build can switch it and compare; airoc_oob_poll_kicks counts.
+ */
+volatile uint32_t airoc_oob_poll_enable;
+volatile uint32_t airoc_oob_poll_kicks;
+
+#if DT_INST_NODE_HAS_PROP(0, wifi_host_wake_gpios)
+static struct k_timer airoc_oob_timer;
+static bool airoc_oob_timer_ready;
+static volatile bool airoc_oob_armed;
+static bool airoc_oob_was_asserted;
+
+static void airoc_oob_timer_fn(struct k_timer *timer)
+{
+	const struct device *dev = DEVICE_DT_GET(DT_DRV_INST(0));
+	struct airoc_wifi_data *data = dev->data;
+	const struct airoc_wifi_config *config = dev->config;
+	const int expected = (CY_WIFI_HOST_WAKE_IRQ_EVENT == GPIO_INT_TRIG_LOW) ? 0 : 1;
+	bool asserted;
+
+	ARG_UNUSED(timer);
+
+	if (!airoc_oob_armed || data->whd_drv == NULL) {
+		airoc_oob_was_asserted = false;
+		return;
+	}
+
+	asserted = (gpio_pin_get_dt(&config->wifi_host_wake_gpio) == expected);
+	if (asserted && airoc_oob_was_asserted && airoc_oob_poll_enable != 0U) {
+		airoc_oob_poll_kicks++;
+		whd_thread_notify_irq(data->whd_drv);
+	}
+	airoc_oob_was_asserted = asserted;
+}
+
+static void airoc_oob_watch(bool on)
+{
+	if (!airoc_oob_timer_ready) {
+		k_timer_init(&airoc_oob_timer, airoc_oob_timer_fn, NULL);
+		airoc_oob_timer_ready = true;
+	}
+	airoc_oob_armed = on;
+	if (on) {
+		k_timer_start(&airoc_oob_timer, K_MSEC(100), K_MSEC(100));
+	} else {
+		k_timer_stop(&airoc_oob_timer);
+	}
+}
+#endif /* DT_INST_NODE_HAS_PROP(0, wifi_host_wake_gpios) */
+
 void whd_bus_sdio_oob_irq_handler(const struct device *port, struct gpio_callback *cb,
 				  gpio_port_pins_t pins)
 {
@@ -310,6 +375,9 @@ whd_result_t whd_bus_sdio_unregister_oob_intr(whd_driver_t whd_driver)
 	int ret;
 	const whd_oob_config_t *oob_config = &whd_driver->bus_priv->sdio_config.oob_config;
 
+	/* the watch must be off before the driver it notifies is freed */
+	airoc_oob_watch(false);
+
 	/* Disable OOB pin interrupts */
 	ret = gpio_pin_interrupt_configure_dt(oob_config->host_oob_pin, GPIO_INT_DISABLE);
 	if (ret != 0) {
@@ -329,6 +397,8 @@ whd_result_t whd_bus_sdio_enable_oob_intr(whd_driver_t whd_driver, whd_bool_t en
 	const whd_oob_config_t *oob_config = &whd_driver->bus_priv->sdio_config.oob_config;
 	uint32_t trig_conf =
 		(oob_config->is_falling_edge == WHD_TRUE) ? GPIO_INT_TRIG_LOW : GPIO_INT_TRIG_HIGH;
+
+	airoc_oob_watch(enable == WHD_TRUE);
 
 	/* Enable OOB pin interrupts */
 	ret = gpio_pin_interrupt_configure_dt(oob_config->host_oob_pin,
