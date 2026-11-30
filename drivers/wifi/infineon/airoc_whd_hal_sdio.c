@@ -250,10 +250,15 @@ whd_result_t whd_bus_sdio_irq_enable(whd_driver_t whd_driver, whd_bool_t enable)
  * running the line is asserted for well under a millisecond at a time, so this
  * does nothing.
  *
- * Off unless airoc_oob_poll_enable is non-zero. It is a plain variable so a
- * diagnostic build can switch it and compare; airoc_oob_poll_kicks counts.
+ * On by default. airoc_oob_poll_enable is a plain variable so a diagnostic
+ * build can switch it and compare; airoc_oob_poll_kicks counts. Compared on
+ * Arduino Opta, 2026-11-30, with the SDIO host recovering from a CMD53 that
+ * did not end: watch off, the host was READY again but the line stayed
+ * asserted and nothing was received until an MCU reset; watch switched on,
+ * one notification and the link carried traffic again 6 s later. Five such
+ * events in a row then recovered without a reset.
  */
-volatile uint32_t airoc_oob_poll_enable;
+volatile uint32_t airoc_oob_poll_enable = 1U;
 volatile uint32_t airoc_oob_poll_kicks;
 
 #if DT_INST_NODE_HAS_PROP(0, wifi_host_wake_gpios)
